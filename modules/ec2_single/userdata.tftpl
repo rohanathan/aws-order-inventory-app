@@ -1,0 +1,224 @@
+#!/bin/bash
+# FastAPI + DynamoDB backend boot script
+set -ux
+exec > >(tee -a /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+echo "--- user-data: start ---"
+
+APP_PORT="${app_port}"
+
+# Retry helper
+retry() { n=0; until "$@"; do n=$((n+1)); [ $n -ge 6 ] && return 1; sleep $((n*5)); done; }
+
+echo "Installing Python..."
+retry dnf makecache -y || true
+retry dnf -y install python3 python3-pip
+
+echo "Creating app..."
+mkdir -p /opt/app
+cat >/opt/app/main.py <<'PY'
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from typing import Dict, Any
+import os, boto3, uuid, json
+
+app = FastAPI()
+
+# CORS (allow all for now)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Env vars
+REGION    = os.environ.get("AWS_REGION")
+ORDERS    = os.environ.get("ORDERS_TABLE")
+INVENTORY = os.environ.get("INVENTORY_TABLE")
+LOW_STOCK_QUEUE_URL = os.environ.get("LOW_STOCK_QUEUE_URL")
+INVOICE_QUEUE_URL   = os.environ.get("INVOICE_QUEUE_URL")
+
+dynamodb = boto3.resource("dynamodb", region_name=REGION)
+orders_table = dynamodb.Table(ORDERS) if ORDERS else None
+inventory_table = dynamodb.Table(INVENTORY) if INVENTORY else None
+sqs = boto3.client("sqs", region_name=REGION)
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+@app.get("/ddb-check")
+def ddb_check():
+    if not ORDERS or not INVENTORY:
+        raise HTTPException(status_code=500, detail="Env vars missing")
+    try:
+        client = boto3.client("dynamodb", region_name=REGION)
+        o = client.describe_table(TableName=ORDERS)
+        i = client.describe_table(TableName=INVENTORY)
+        return {
+            "ok": True,
+            "orders": o["Table"]["TableStatus"],
+            "inventory": i["Table"]["TableStatus"],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# -------- Inventory --------
+@app.put("/inventory/{sku}")
+def put_inventory(sku: str, payload: Dict[str, Any]):
+    """Insert or update an inventory item"""
+    payload["sku"] = sku
+    inventory_table.put_item(Item=payload)
+    return {"message": "Item stored", "item": payload}
+
+@app.get("/inventory/{sku}")
+def get_inventory(sku: str):
+    resp = inventory_table.get_item(Key={"sku": sku})
+    if "Item" not in resp:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return resp["Item"]
+
+@app.get("/inventory")
+def list_inventory():
+    resp = inventory_table.scan(Limit=50)
+    return {"items": resp.get("Items", [])}
+
+# -------- Orders --------
+@app.post("/orders")
+def create_order(payload: Dict[str, Any]):
+    """Create an order and decrement inventory stock"""
+    order_id = str(uuid.uuid4())
+    sku = payload.get("sku")
+    qty = int(payload.get("quantity", 1))
+    email = payload.get("customerEmail")
+    name = payload.get("customerName")
+
+    if not sku or not email:
+        raise HTTPException(status_code=400, detail="Missing required fields")
+
+    try:
+        client = boto3.client("dynamodb", region_name=REGION)
+        client.transact_write_items(
+            TransactItems=[
+                {
+                    "Put": {
+                        "TableName": ORDERS,
+                        "Item": {
+                            "orderId": {"S": order_id},
+                            "sku": {"S": sku},
+                            "quantity": {"N": str(qty)},
+                            "customerEmail": {"S": email},
+                            "customerName": {"S": name or ""},
+                        },
+                    }
+                },
+                {
+                    "Update": {
+                        "TableName": INVENTORY,
+                        "Key": {"sku": {"S": sku}},
+                        "UpdateExpression": "SET stock = stock - :q",
+                        "ConditionExpression": "stock >= :q",
+                        "ExpressionAttributeValues": {":q": {"N": str(qty)}},
+                    }
+                },
+            ]
+        )
+
+        # After successful write, get updated stock
+        new_item = inventory_table.get_item(Key={"sku": sku}).get("Item", {})
+        remaining = int(new_item.get("stock", 0)) if new_item else 0
+
+        # Send invoice message
+        if INVOICE_QUEUE_URL:
+            sqs.send_message(
+                QueueUrl=INVOICE_QUEUE_URL,
+                MessageBody=json.dumps({
+                    "orderId": order_id,
+                    "sku": sku,
+                    "quantity": qty,
+                    "customerEmail": email,
+                    "customerName": name or ""
+                })
+            )
+
+        # Low stock alert if threshold reached
+        if LOW_STOCK_QUEUE_URL and remaining <= 5:
+            sqs.send_message(
+                QueueUrl=LOW_STOCK_QUEUE_URL,
+                MessageBody=json.dumps({
+                    "sku": sku,
+                    "stock": remaining
+                })
+            )
+
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Order failed: {e}")
+
+    return {
+        "orderId": order_id,
+        "sku": sku,
+        "quantity": qty,
+        "customerEmail": email,
+        "customerName": name,
+        "message": "Order placed. You will receive an invoice shortly.",
+    }
+
+@app.get("/orders/{order_id}")
+def get_order(order_id: str):
+    resp = orders_table.get_item(Key={"orderId": order_id})
+    if "Item" not in resp:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return resp["Item"]
+
+@app.get("/orders")
+def list_orders():
+    resp = orders_table.scan(Limit=50)
+    return {"orders": resp.get("Items", [])}
+PY
+
+echo "Installing Python deps..."
+retry pip3 install --upgrade pip
+retry pip3 install fastapi "uvicorn[standard]" boto3
+
+# Env config
+cat >/etc/sysconfig/mvp <<EOF
+APP_PORT=${app_port}
+ORDERS_TABLE=${orders_table}
+INVENTORY_TABLE=${inventory_table}
+AWS_REGION=${aws_region}
+LOW_STOCK_QUEUE_URL=${low_stock_queue_url}
+INVOICE_QUEUE_URL=${invoice_queue_url}
+EOF
+
+# Systemd service
+cat >/etc/systemd/system/mvp.service <<'UNIT'
+[Unit]
+Description=AWS MVP FastAPI
+After=network.target
+
+[Service]
+User=root
+Group=root
+WorkingDirectory=/opt/app
+EnvironmentFile=/etc/sysconfig/mvp
+# Inline port to avoid env expansion ambiguity in ExecStart
+ExecStart=/usr/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port ${app_port}
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+echo "Starting service..."
+systemctl daemon-reload
+systemctl enable mvp.service
+systemctl start mvp.service
+
+sleep 3
+systemctl status mvp.service --no-pager || true
+
+echo "--- user-data: done ---"
